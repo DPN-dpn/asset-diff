@@ -1,7 +1,9 @@
 import os
 import json
 import glob
-import re
+from collections import defaultdict
+
+from .ini_parser import collect_mod_ini_files, parse_mod_dir
 
 FORMAT_INFO = {
     "R32G32B32A32_FLOAT": {"size": 16, "struct": "4f", "type": "float"},
@@ -99,6 +101,34 @@ def get_layout_diff(old_layout, new_layout, old_hash_str, new_hash_str, old_stri
 def load_hash_json(filepath):
     with open(filepath, 'r', encoding='utf-8') as f:
         return json.load(f)
+
+
+def flatten_texture_hashes(tex_list):
+    """중첩된 texture_hashes 배열을 [type, ext, hash, ...] 항목 리스트로 평탄화합니다."""
+    res = []
+    if not isinstance(tex_list, list):
+        return res
+    for item in tex_list:
+        if isinstance(item, list):
+            if len(item) >= 3 and isinstance(item[0], str) and isinstance(item[2], str):
+                res.append(item)
+            else:
+                res.extend(flatten_texture_hashes(item))
+    return res
+
+
+def read_vb0_stride(filepath):
+    """vb0.txt 파일 첫 줄에서 stride 정수를 읽어 반환합니다."""
+    if not filepath or not os.path.exists(filepath):
+        return None
+    try:
+        with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+            first_line = f.readline().strip()
+            if first_line.startswith("stride:"):
+                return int(first_line.split(":", 1)[1].strip())
+    except (OSError, ValueError):
+        pass
+    return None
 
 def parse_vb_txt(filepath):
     """
@@ -239,19 +269,8 @@ def extract_hash_diff(old_dir, new_dir):
         
         if old_vb0_files and new_vb0_files:
             # Stride 변화 감지
-            import re
-            old_stride = None
-            new_stride = None
-            
-            with open(old_vb0_files[0], 'r', encoding='utf-8') as f:
-                first_line = f.readline().strip()
-                if first_line.startswith("stride:"):
-                    old_stride = int(first_line.split(":")[1].strip())
-                    
-            with open(new_vb0_files[0], 'r', encoding='utf-8') as f:
-                first_line = f.readline().strip()
-                if first_line.startswith("stride:"):
-                    new_stride = int(first_line.split(":")[1].strip())
+            old_stride = read_vb0_stride(old_vb0_files[0])
+            new_stride = read_vb0_stride(new_vb0_files[0])
                     
             if old_stride is not None and new_stride is not None and old_stride != new_stride:
                 diff_result["STRIDE_CHANGES"][comp_name] = f"{old_stride} -> {new_stride}"
@@ -299,7 +318,6 @@ def extract_hash_diff(old_dir, new_dir):
 
             if mapping_freq:
                 final_mapping = {}
-                from collections import defaultdict
                 grouped = defaultdict(list)
                 for (o_idx, n_idx), freq in mapping_freq.items():
                     grouped[o_idx].append((freq, n_idx))
@@ -341,12 +359,10 @@ def extract_hash_diff(old_dir, new_dir):
 
 def extract_mod_diff(mod_dir, asset_dir, user_mapping):
     """
-    사용자의 수동 매핑(user_mapping) 데이터를 기반으로
-    모드 디렉토리(Old Mod)와 에셋 디렉토리(New Asset) 간의 해시 매핑(Mod Diff)을 생성합니다.
-    user_mapping 구조: { "section_name": "component_name" }
+    사용자의 매핑(user_mapping) 데이터를 기반으로
+    모드 디렉토리(Old Mod)와 에셋 디렉토리(New Asset) 간의 해시/인덱스/Stride 변경점을 추출합니다.
+    user_mapping 구조: { "section_name": {"part": "component_name", "type": "hash_type"} }
     """
-    from .ini_parser import parse_ini_for_diff
-    
     diff_result = {
         "HASH_MAPPING": {},
         "INDEX_CHANGES": {},
@@ -356,23 +372,11 @@ def extract_mod_diff(mod_dir, asset_dir, user_mapping):
         "WARNINGS": []
     }
     
-    ini_files = []
-    for root, _, files in os.walk(mod_dir):
-        for f in files:
-            if f.lower().endswith(".ini"):
-                base_f = f.lower()
-                if not base_f.startswith("desktop") and not base_f.startswith("disabled"):
-                    ini_files.append(os.path.join(root, f))
-                    
-    if not ini_files:
+    if not collect_mod_ini_files(mod_dir):
         diff_result["WARNINGS"].append(f"모드 폴더에 .ini 파일이 없습니다: {mod_dir}")
         return diff_result
         
-    parsed_ini = {"overrides": {}, "resources": {}}
-    for ini_path in ini_files:
-        parsed = parse_ini_for_diff(ini_path)
-        parsed_ini["overrides"].update(parsed.get("overrides", {}))
-        parsed_ini["resources"].update(parsed.get("resources", {}))
+    parsed_ini = parse_mod_dir(mod_dir)
     
     asset_hash_file = os.path.join(asset_dir, "hash.json")
     if not os.path.exists(asset_hash_file):
@@ -383,12 +387,11 @@ def extract_mod_diff(mod_dir, asset_dir, user_mapping):
     asset_dict = {comp["component_name"]: comp for comp in asset_json}
     
     # 1. Group sections by component
-    comp_to_sections = {}
+    comp_to_sections = defaultdict(list)
     for sec_name, mapping_info in user_mapping.items():
         comp_name = mapping_info.get("part")
-        if comp_name not in comp_to_sections:
-            comp_to_sections[comp_name] = []
-        comp_to_sections[comp_name].append(sec_name)
+        if comp_name:
+            comp_to_sections[comp_name].append(sec_name)
         
     for comp_name, sections in comp_to_sections.items():
         if comp_name not in asset_dict:
@@ -396,9 +399,12 @@ def extract_mod_diff(mod_dir, asset_dir, user_mapping):
             continue
             
         asset_comp = asset_dict[comp_name]
+        flat_texs = flatten_texture_hashes(asset_comp.get("texture_hashes", []))
         
-        # Collect old indexes to map by match_first_index
         old_indexes_info = []
+        slot_strides = {}      # vb0/vb1/vb2 -> stride
+        override_byte_stride = None
+        old_vb0_txt_filename = None
         
         for sec_name in sections:
             mapping_info = user_mapping[sec_name]
@@ -411,77 +417,64 @@ def extract_mod_diff(mod_dir, asset_dir, user_mapping):
             override_data = parsed_ini["overrides"][sec_name]
             old_hash = override_data.get("hash")
             
-            if hash_type in ["draw_vb", "position_vb", "blend_vb", "texcoord_vb", "ib"]:
+            if hash_type in ("draw_vb", "position_vb", "blend_vb", "texcoord_vb", "ib"):
                 new_hash = asset_comp.get(hash_type)
             else:
                 new_hash = None
-                def get_flat_texs(t_list):
-                    res = []
-                    for item in t_list:
-                        if isinstance(item, list):
-                            if len(item) >= 3 and isinstance(item[0], str) and isinstance(item[2], str):
-                                res.append(item)
-                            else:
-                                res.extend(get_flat_texs(item))
-                    return res
-                    
-                flat_texs = get_flat_texs(asset_comp.get("texture_hashes", []))
                 for t in flat_texs:
                     if t[0] == hash_type:
                         new_hash = t[2]
                         break
                         
-            if old_hash and new_hash and old_hash != new_hash:
+            if old_hash and new_hash and old_hash.lower() != new_hash.lower():
                 diff_result["HASH_MAPPING"][old_hash] = new_hash
                 
-            # Collect index for this section
+            # Collect index for this section (only IB sections with match_first_index)
             idx = override_data.get("match_first_index")
-            cnt = override_data.get("match_index_count", 0)
+            cnt = override_data.get("match_index_count")
             if idx is not None:
                 old_indexes_info.append((idx, cnt, sec_name, override_data))
                 
-            # STRIDE and LAYOUT
-            vb0_res = override_data.get("vb0")
-            if vb0_res:
-                res_data = parsed_ini["resources"].get(vb0_res, {})
-                old_stride = res_data.get("stride")
-                old_filename = res_data.get("filename")
-                
-                if old_stride and old_filename:
-                    new_vb0_files = glob.glob(os.path.join(asset_dir, f"*{comp_name}*-vb0=*.txt"))
-                    if new_vb0_files:
-                        new_stride = None
-                        with open(new_vb0_files[0], 'r', encoding='utf-8') as f:
-                            first_line = f.readline().strip()
-                            if first_line.startswith("stride:"):
-                                new_stride = int(first_line.split(":")[1].strip())
+            # Collect combined stride components across vb0/vb1/vb2
+            for vb_slot in ("vb0", "vb1", "vb2"):
+                res_name = override_data.get(vb_slot)
+                if res_name and vb_slot not in slot_strides:
+                    res_data = parsed_ini["resources"].get(res_name, {})
+                    if res_data.get("stride"):
+                        slot_strides[vb_slot] = res_data["stride"]
+                    if vb_slot == "vb0" and res_data.get("filename", "").lower().endswith(".txt"):
+                        old_vb0_txt_filename = res_data.get("full_path") or res_data.get("filename")
                         
-                        if new_stride is not None and old_stride != new_stride:
-                            diff_result["STRIDE_CHANGES"][comp_name] = f"{old_stride} -> {new_stride}"
-                            
-                            if old_filename.lower().endswith(".txt"):
-                                # Search for the old txt file recursively in mod_dir
-                                found_old_txt = None
-                                for root, _, files in os.walk(mod_dir):
-                                    for f in files:
-                                        if f.lower() == old_filename.lower():
-                                            found_old_txt = os.path.join(root, f)
-                                            break
-                                    if found_old_txt: break
-                                    
-                                if found_old_txt:
-                                    old_layout = parse_vb_layout(found_old_txt)
-                                    new_layout = parse_vb_layout(new_vb0_files[0])
-                                    
-                                    old_hash_str = found_old_txt.split('=')[-1].split('.')[0] if '=' in found_old_txt else ""
-                                    new_hash_str = new_vb0_files[0].split('=')[-1].split('.')[0] if '=' in new_vb0_files[0] else ""
-                                    
-                                    layout_diff = get_layout_diff(old_layout, new_layout, old_hash_str, new_hash_str, old_stride, new_stride)
-                                    if layout_diff:
-                                        diff_result["LAYOUT_CHANGES"][comp_name] = layout_diff
+            if override_byte_stride is None and override_data.get("override_byte_stride"):
+                override_byte_stride = override_data["override_byte_stride"]
+
+        # Compare combined mod stride against new asset vb0.txt stride
+        new_vb0_files = glob.glob(os.path.join(asset_dir, f"*{comp_name}*-vb0=*.txt"))
+        if new_vb0_files:
+            new_stride = read_vb0_stride(new_vb0_files[0])
+            # 3DMigoto 모드는 vb0(Position) + vb1(Texcoord) + vb2(Blend)로 분리되어 있으므로
+            # 세 슬롯이 모두 잡히면 합산 stride를, 아니면 override_byte_stride(합산 규격일 때)를 비교
+            old_combined_stride = None
+            if all(s in slot_strides for s in ("vb0", "vb1", "vb2")):
+                old_combined_stride = slot_strides["vb0"] + slot_strides["vb1"] + slot_strides["vb2"]
+            elif override_byte_stride and override_byte_stride > slot_strides.get("vb0", 0):
+                old_combined_stride = override_byte_stride
+            elif old_vb0_txt_filename and "vb0" in slot_strides:
+                old_combined_stride = slot_strides["vb0"]
+
+            if new_stride is not None and old_combined_stride is not None and old_combined_stride != new_stride:
+                diff_result["STRIDE_CHANGES"][comp_name] = f"{old_combined_stride} -> {new_stride}"
+                if old_vb0_txt_filename and os.path.exists(old_vb0_txt_filename):
+                    old_layout = parse_vb_layout(old_vb0_txt_filename)
+                    new_layout = parse_vb_layout(new_vb0_files[0])
+                    old_hash_str = old_vb0_txt_filename.split('=')[-1].split('.')[0] if '=' in old_vb0_txt_filename else ""
+                    new_hash_str = new_vb0_files[0].split('=')[-1].split('.')[0] if '=' in new_vb0_files[0] else ""
+                    layout_diff = get_layout_diff(old_layout, new_layout, old_hash_str, new_hash_str, old_combined_stride, new_stride)
+                    if layout_diff:
+                        diff_result["LAYOUT_CHANGES"][comp_name] = layout_diff
                                         
-        # Process INDEX_CHANGES
-        old_indexes_info.sort(key=lambda x: x[0]) # sort by match_first_index
+        # Process INDEX_CHANGES (only report actual changes; ignore None match_index_count)
+        old_indexes_info.sort(key=lambda x: x[0])
         new_indexes = asset_comp.get("object_indexes", [])
         new_counts = asset_comp.get("object_index_counts", [])
         classes = asset_comp.get("object_classifications", [])
@@ -489,18 +482,23 @@ def extract_mod_diff(mod_dir, asset_dir, user_mapping):
         for i, (old_idx, old_cnt, sec_name, override_data) in enumerate(old_indexes_info):
             if i < len(new_indexes):
                 new_idx = new_indexes[i]
-                new_cnt = new_counts[i] if i < len(new_counts) else 0
+                new_cnt = new_counts[i] if i < len(new_counts) else None
                 cls_name = classes[i] if i < len(classes) else f"Section_{i}"
                 
-                if old_idx != new_idx or old_cnt != new_cnt:
+                idx_changed = old_idx != new_idx
+                cnt_changed = old_cnt is not None and new_cnt is not None and old_cnt != new_cnt
+                
+                if idx_changed or cnt_changed:
                     if comp_name not in diff_result["INDEX_CHANGES"]:
                         diff_result["INDEX_CHANGES"][comp_name] = {
-                            "old_ib_hash": override_data.get("ib") or asset_comp.get("ib"),
+                            "old_ib_hash": override_data.get("hash") or asset_comp.get("ib"),
                             "new_ib_hash": asset_comp.get("ib")
                         }
-                    diff_result["INDEX_CHANGES"][comp_name][cls_name] = {
-                        "match_first_index": f"{old_idx} -> {new_idx}",
-                        "match_index_count": f"{old_cnt} -> {new_cnt}"
-                    }
+                    entry = {}
+                    if idx_changed:
+                        entry["match_first_index"] = f"{old_idx} -> {new_idx}"
+                    if cnt_changed:
+                        entry["match_index_count"] = f"{old_cnt} -> {new_cnt}"
+                    diff_result["INDEX_CHANGES"][comp_name][cls_name] = entry
 
     return diff_result

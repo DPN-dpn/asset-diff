@@ -1,12 +1,16 @@
 import json
 import os
+import re
+import threading
 import tkinter as tk
 import tkinter.filedialog as fd
-import tkinter.simpledialog as sd
+import tkinter.messagebox as mb
 import traceback
 from tkinter import ttk
 
-from backend.extractor import extract_hash_diff
+from backend.extractor import extract_hash_diff, extract_mod_diff, flatten_texture_hashes
+from backend.ini_parser import collect_mod_ini_files, parse_mod_dir
+from backend.mod_matcher import suggest_mod_mappings
 from backend.scanner import scan_assets, scan_mods
 from backend.script_generator import generate_script
 
@@ -108,34 +112,38 @@ class DiffPage(ttk.Frame):
                 break
 
     def execute_extraction(self):
-        import threading
-        thread = threading.Thread(target=self._execute_extraction_thread)
-        thread.daemon = True
-        thread.start()
-
-    def _execute_extraction_thread(self):
         if not self.pair_rows:
             self.context.logger.log("[경고] 비교할 짝이 캔버스에 하나도 없습니다.")
             return
-        if not os.path.exists(self.context.output_dir):
-            os.makedirs(self.context.output_dir)
-            
-        final_output = {}
-        processed_count = 0
-        
-        self.context.logger.log("=========================================")
-        self.context.logger.log("Diff 추출 작업을 시작합니다...")
-        
+
+        # 메인 스레드에서 UI 값 수집 (Tkinter 스레드 안전성 보장)
+        pairs = []
         for old_cb, new_cb, _ in self.pair_rows:
             old_val = old_cb.get()
             new_val = new_cb.get()
-            
-            if not old_val or not new_val or old_val == "Old Asset 선택" or new_val == "New Asset 선택":
-                continue
-                
+            if old_val and new_val and old_val != "Old Asset 선택" and new_val != "New Asset 선택":
+                pairs.append((old_val, new_val))
+
+        if not pairs:
+            self.context.logger.log("[경고] 유효한 짝이 선택되지 않았습니다.")
+            return
+
+        thread = threading.Thread(target=self._execute_extraction_thread, args=(pairs,), daemon=True)
+        thread.start()
+
+    def _execute_extraction_thread(self, pairs):
+        os.makedirs(self.context.output_dir, exist_ok=True)
+
+        final_output = {}
+        processed_count = 0
+
+        self.context.logger.log("=========================================")
+        self.context.logger.log("Diff 추출 작업을 시작합니다...")
+
+        for old_val, new_val in pairs:
             old_path = os.path.join(self.context.old_dir, old_val)
             new_path = os.path.join(self.context.new_dir, new_val)
-            
+
             try:
                 pair_name = f"{old_val} -> {new_val}"
                 self.context.logger.log(f"-> 처리 중: {pair_name}")
@@ -145,10 +153,6 @@ class DiffPage(ttk.Frame):
             except Exception as e:
                 self.context.logger.log(f"[오류] '{pair_name}' 처리 실패: {e}")
                 return
-                
-        if processed_count == 0:
-            self.context.logger.log("[경고] 유효한 짝이 선택되지 않았습니다.")
-            return
 
         output_file = os.path.join(self.context.output_dir, "diff.json")
         try:
@@ -157,11 +161,10 @@ class DiffPage(ttk.Frame):
             self.context.logger.log(f"[완료] 총 {processed_count}쌍의 비교 추출이 완료되었습니다.")
             self.context.logger.log(f"[저장됨] {output_file}")
             self.context.logger.log("=========================================")
-            
-            # 탐색기 열기
+
             if os.name == 'nt':
                 os.startfile(self.context.output_dir)
-                
+
         except Exception as e:
             self.context.logger.log(f"[오류] 저장 실패: {e}")
 
@@ -170,8 +173,11 @@ class ModDiffPage(ttk.Frame):
         super().__init__(parent)
         self.context = context
         self.asset_parts = []
+        self.asset_part_details = {}
         self.ini_sections = {}
+        self.parsed_ini = {"overrides": {}, "resources": {}}
         self.mapping_vars = {}
+        self.match_info = {}
         
         self.text_rows = []
         self.cb_rows = []
@@ -213,7 +219,7 @@ class ModDiffPage(ttk.Frame):
         scroll_al.pack(side=tk.RIGHT, fill=tk.Y)
         self.asset_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         
-        # Right Frame - Search bar
+        # Right Frame - Search bar & Auto-match buttons
         search_frame = ttk.Frame(self.right_frame)
         search_frame.pack(fill=tk.X, padx=5, pady=5)
         ttk.Label(search_frame, text="검색:").pack(side=tk.LEFT)
@@ -221,6 +227,12 @@ class ModDiffPage(ttk.Frame):
         self.search_var.trace_add("write", lambda *args: self.filter_mod_list())
         search_entry = ttk.Entry(search_frame, textvariable=self.search_var)
         search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+        
+        btn_auto_match = ttk.Button(search_frame, text="자동 매칭", command=self.run_auto_match)
+        btn_auto_match.pack(side=tk.LEFT, padx=(0, 4))
+        
+        btn_reset_match = ttk.Button(search_frame, text="초기화", command=self.reset_mappings)
+        btn_reset_match.pack(side=tk.LEFT)
         
         # Right Frame - Dual Canvas
         canvas_container = ttk.Frame(self.right_frame)
@@ -255,20 +267,22 @@ class ModDiffPage(ttk.Frame):
         self.mod_cb_window = self.mod_cb_canvas.create_window((0, 0), window=self.mod_cb_frame, anchor="nw")
         
         def on_mousewheel(event):
+            if not self.winfo_ismapped():
+                return
             try:
                 x, y = self.winfo_pointerxy()
                 rx, ry = self.right_frame.winfo_rootx(), self.right_frame.winfo_rooty()
                 rw, rh = self.right_frame.winfo_width(), self.right_frame.winfo_height()
-                if rx <= x <= rx+rw and ry <= y <= ry+rh:
-                    delta = int(-1*(event.delta/120))
+                if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                    delta = int(-1 * (event.delta / 120))
                     self.mod_text_canvas.yview_scroll(delta, "units")
                     self.mod_cb_canvas.yview_scroll(delta, "units")
                     return
                 ax, ay = self.left_frame.winfo_rootx(), self.left_frame.winfo_rooty()
                 aw, ah = self.left_frame.winfo_width(), self.left_frame.winfo_height()
-                if ax <= x <= ax+aw and ay <= y <= ay+ah:
-                    self.asset_text.yview_scroll(int(-1*(event.delta/120)), "units")
-            except:
+                if ax <= x <= ax + aw and ay <= y <= ay + ah:
+                    self.asset_text.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            except tk.TclError:
                 pass
                 
         self.bind_all("<MouseWheel>", on_mousewheel)
@@ -281,25 +295,21 @@ class ModDiffPage(ttk.Frame):
         btn_extract.pack(fill=tk.X)
         
     def refresh_lists(self):
-        from backend.scanner import scan_assets, scan_mods
         assets = scan_assets(self.context.new_dir)
-        mods = scan_mods("old mod")
+        mods = scan_mods(self.context.old_mod_dir)
         
         self.cb_asset['values'] = assets
         self.cb_mod['values'] = mods
         self.context.logger.log("에셋 및 모드 목록이 갱신되었습니다.")
         
     def load_data(self):
-        import os, json, glob
-        from backend.ini_parser import parse_ini_for_diff
-        
         asset_val = self.cb_asset.get()
         mod_val = self.cb_mod.get()
         
-        if not asset_val or asset_val.startswith("에셋"):
+        if not asset_val or asset_val in ("신규 에셋 선택", "에셋 선택"):
             self.context.logger.log("[경고] 에셋을 먼저 선택하세요.")
             return
-        if not mod_val or mod_val.startswith("모드"):
+        if not mod_val or mod_val in ("구버전 모드 선택", "모드 선택"):
             self.context.logger.log("[경고] 모드를 먼저 선택하세요.")
             return
             
@@ -319,67 +329,90 @@ class ModDiffPage(ttk.Frame):
                 self.asset_text.insert(tk.END, f"[{c_name}]\n")
                 
                 details = []
-                for key in ["draw_vb", "position_vb", "blend_vb", "texcoord_vb", "ib"]:
+                for key in ("draw_vb", "position_vb", "blend_vb", "texcoord_vb", "ib"):
                     val = comp.get(key)
                     if val:
                         self.asset_text.insert(tk.END, f"  {key}: {val}\n")
                         details.append(key)
                         
-                texs = comp.get("texture_hashes")
-                if texs:
-                    def get_flat_texs(t_list):
-                        res = []
-                        for item in t_list:
-                            if isinstance(item, list):
-                                if len(item) >= 3 and isinstance(item[0], str) and isinstance(item[2], str):
-                                    res.append(item)
-                                else:
-                                    res.extend(get_flat_texs(item))
-                        return res
-                        
-                    flat_texs = get_flat_texs(texs)
-                    seen = set()
-                    for t in flat_texs:
-                        if t[0] not in seen:
-                            seen.add(t[0])
-                            details.append(t[0])
-                            self.asset_text.insert(tk.END, f"  {t[0]}: {t[2]}\n")
+                flat_texs = flatten_texture_hashes(comp.get("texture_hashes", []))
+                seen = set()
+                for t in flat_texs:
+                    if t[0] not in seen:
+                        seen.add(t[0])
+                        details.append(t[0])
+                        self.asset_text.insert(tk.END, f"  {t[0]}: {t[2]}\n")
                             
                 self.asset_part_details[c_name] = details
-                self.asset_text.insert(tk.END, "-"*30 + "\n")
+                self.asset_text.insert(tk.END, "-" * 30 + "\n")
         else:
             self.context.logger.log(f"[에러] {asset_val}에 hash.json이 없습니다.")
             return
             
         # Load Mod info
-        mod_path = os.path.join("old mod", mod_val)
-        ini_files = []
-        for root, _, files in os.walk(mod_path):
-            for f in files:
-                if f.lower().endswith(".ini"):
-                    base_f = f.lower()
-                    if not base_f.startswith("desktop") and not base_f.startswith("disabled"):
-                        ini_files.append(os.path.join(root, f))
-        
+        mod_path = os.path.join(self.context.old_mod_dir, mod_val)
         self.mapping_vars.clear()
+        self.match_info.clear()
         
-        if not ini_files:
+        if not collect_mod_ini_files(mod_path):
             self.context.logger.log(f"[에러] {mod_val}에 .ini 파일이 없습니다.")
             return
             
-        self.ini_sections = {}
-        for f in ini_files:
-            parsed = parse_ini_for_diff(f)
-            self.ini_sections.update(parsed.get("overrides", {}))
+        self.parsed_ini = parse_mod_dir(mod_path)
+        self.ini_sections = self.parsed_ini["overrides"]
             
         self.filter_mod_list()
         
-        self.context.logger.log("에셋 및 모드 데이터를 성공적으로 불러왔습니다.")
+        self.context.logger.log("에셋 및 모드 데이터를 성공적으로 불러왔습니다. ('자동 매칭' 버튼으로 추천 매핑을 실행할 수 있습니다.)")
+
+    def run_auto_match(self):
+        asset_val = self.cb_asset.get()
+        mod_val = self.cb_mod.get()
+        if not self.ini_sections or not self.asset_parts:
+            self.context.logger.log("[경고] 먼저 에셋과 모드를 불러오세요.")
+            return
+            
+        mod_dir = os.path.join(self.context.old_mod_dir, mod_val)
+        asset_dir = os.path.join(self.context.new_dir, asset_val)
+        
+        try:
+            suggestions = suggest_mod_mappings(mod_dir, asset_dir, self.parsed_ini)
+        except Exception as e:
+            self.context.logger.log(f"[에러] 자동 매칭 중 오류 발생: {e}")
+            return
+            
+        self.match_info = suggestions
+        applied = 0
+        for sec_name, info in suggestions.items():
+            part = info["part"]
+            h_type = info["type"]
+            if part not in self.asset_part_details or h_type not in self.asset_part_details[part]:
+                continue
+            var_part = self.mapping_vars.get(f"{sec_name}_part")
+            var_type = self.mapping_vars.get(f"{sec_name}_type")
+            if not var_part:
+                var_part = tk.StringVar(self.mod_cb_frame, value=part)
+                self.mapping_vars[f"{sec_name}_part"] = var_part
+            else:
+                var_part.set(part)
+            if not var_type:
+                var_type = tk.StringVar(self.mod_cb_frame, value=h_type)
+                self.mapping_vars[f"{sec_name}_type"] = var_type
+            else:
+                var_type.set(h_type)
+            applied += 1
+            
+        self.filter_mod_list()
+        self.context.logger.log(f"[자동 매칭] 총 {len(self.ini_sections)}개 섹션 중 {applied}개 항목이 추천 매핑되었습니다.")
+
+    def reset_mappings(self):
+        self.match_info.clear()
+        for var in self.mapping_vars.values():
+            var.set("--")
+        self.filter_mod_list()
+        self.context.logger.log("매핑 선택이 초기화되었습니다.")
 
     def filter_mod_list(self):
-        import tkinter as tk
-        from tkinter import ttk
-        
         for widget in self.mod_text_frame.winfo_children(): widget.destroy()
         for widget in self.mod_cb_frame.winfo_children(): widget.destroy()
         
@@ -389,6 +422,10 @@ class ModDiffPage(ttk.Frame):
         
         for sec_name, data in self.ini_sections.items():
             content_str = f"[{sec_name}]\nhash = {data['hash']}\n{data['hints']}"
+            info = self.match_info.get(sec_name)
+            if info:
+                reasons_str = ", ".join(info.get("reasons", []))
+                content_str += f"\n★ 자동매칭({info['confidence']}): {info['part']}.{info['type']} [{reasons_str}]"
             if keyword and keyword not in content_str.lower():
                 continue
                 
@@ -399,7 +436,15 @@ class ModDiffPage(ttk.Frame):
             t_row = ttk.Frame(self.mod_text_frame)
             t_row.pack(fill=tk.X, pady=2, padx=2)
             
-            lbl = tk.Label(t_row, text=content_str, justify=tk.LEFT, anchor="w", bg="#333333", fg="white")
+            bg_color = "#333333"
+            if info:
+                if info["confidence"] == "높음":
+                    bg_color = "#1f3d2b"
+                elif info["confidence"] == "보통":
+                    bg_color = "#3d351f"
+                else:
+                    bg_color = "#3d2828"
+            lbl = tk.Label(t_row, text=content_str, justify=tk.LEFT, anchor="w", bg=bg_color, fg="white")
             lbl.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
             
             c_row = ttk.Frame(self.mod_cb_frame)
@@ -458,9 +503,6 @@ class ModDiffPage(ttk.Frame):
         self.mod_cb_canvas.yview_moveto(0)
 
     def execute_extraction(self):
-        import os, json
-        from backend.extractor import extract_mod_diff
-        
         asset_val = self.cb_asset.get()
         mod_val = self.cb_mod.get()
         
@@ -482,26 +524,25 @@ class ModDiffPage(ttk.Frame):
             self.context.logger.log("[경고] 매핑된 항목이 없습니다.")
             return
             
-        mod_dir = os.path.join("old mod", mod_val)
+        mod_dir = os.path.join(self.context.old_mod_dir, mod_val)
         asset_dir = os.path.join(self.context.new_dir, asset_val)
         
         self.context.logger.log("Mod Diff 추출을 시작합니다...")
-        import threading
-        thread = threading.Thread(target=self._execute_extraction_thread, args=(mod_dir, asset_dir, user_mapping, mod_val, asset_val))
-        thread.daemon = True
+        thread = threading.Thread(
+            target=self._execute_extraction_thread,
+            args=(mod_dir, asset_dir, user_mapping, mod_val, asset_val),
+            daemon=True,
+        )
         thread.start()
 
     def _execute_extraction_thread(self, mod_dir, asset_dir, user_mapping, mod_val, asset_val):
-        import os, json, re
-        from backend.extractor import extract_mod_diff
         try:
             diff_result = extract_mod_diff(mod_dir, asset_dir, user_mapping)
             
             output_name = f"{mod_val}_{asset_val}_diff.json"
             output_name = re.sub(r'[\\/*?:"<>|]', "", output_name)
             
-            if not os.path.exists(self.context.output_dir):
-                os.makedirs(self.context.output_dir)
+            os.makedirs(self.context.output_dir, exist_ok=True)
                 
             out_path = os.path.join(self.context.output_dir, output_name)
             with open(out_path, 'w', encoding='utf-8') as f:
@@ -511,8 +552,7 @@ class ModDiffPage(ttk.Frame):
             self.context.logger.log(f"[완료] {output_name} 저장 완료!")
             if os.name == 'nt':
                 os.startfile(self.context.output_dir)
-        except Exception as e:
-            import traceback
+        except Exception:
             err_msg = traceback.format_exc()
             self.context.logger.log(f"[에러] Mod Diff 추출 중 오류 발생:\n{err_msg}")
 
@@ -577,41 +617,76 @@ class ScriptPage(ttk.Frame):
         btn_generate = ttk.Button(bottom_frame, text="픽스툴 작성", padding=10, command=self.generate_tool)
         btn_generate.pack(fill=tk.X)
 
+    @staticmethod
+    def _has_unfixable_stride_changes(val):
+        if not val.get("STRIDE_CHANGES"):
+            return False
+        layout_dict = val.get("LAYOUT_CHANGES", {})
+        if not layout_dict:
+            return True
+        for layout in layout_dict.values():
+            if layout.get("added") or layout.get("removed") or not layout.get("changes"):
+                return True
+        return False
+
     def _parse_and_add_json(self, data):
+        if not isinstance(data, dict):
+            self.context.logger.log("[경고] 유효한 diff JSON 객체 형식이 아닙니다.")
+            return 0
         added = 0
+        updated = 0
         for key, val in data.items():
+            if not isinstance(val, dict):
+                continue
+            display_text = key
+            if self._has_unfixable_stride_changes(val):
+                display_text += " (⚠️ 수동 업데이트 필요)"
+
             if key not in self.loaded_data:
                 self.loaded_data[key] = val
-                display_text = key
-                if val.get("STRIDE_CHANGES"):
-                    is_fixable = True
-                    layout_dict = val.get("LAYOUT_CHANGES", {})
-                    if not layout_dict:
-                        is_fixable = False
-                    else:
-                        for comp_name, layout in layout_dict.items():
-                            if layout.get("added") or layout.get("removed") or not layout.get("changes"):
-                                is_fixable = False
-                                break
-                    
-                    if not is_fixable:
-                        display_text += " (⚠️ 수동 업데이트 필요)"
-                        
                 self.tree.insert("", tk.END, iid=key, text=display_text)
                 self.tree.selection_add(key)
                 added += 1
-        self.context.logger.log(f"총 {added}개의 에셋 diff가 목록에 추가되었습니다.")
+            else:
+                self.loaded_data[key] = val
+                self.tree.item(key, text=display_text)
+                self.tree.selection_add(key)
+                updated += 1
+
+        if updated > 0:
+            self.context.logger.log(f"에셋 diff 목록 반영 완료 (추가 {added}개, 최신 데이터로 갱신 {updated}개).")
+        else:
+            self.context.logger.log(f"총 {added}개의 에셋 diff가 목록에 추가되었습니다.")
+        return added + updated
 
     def load_output(self):
-        output_file = os.path.join(self.context.output_dir, "diff.json")
-        if not os.path.exists(output_file):
-            self.context.logger.log(f"[에러] {output_file} 파일이 없습니다.")
+        output_dir = self.context.output_dir
+        if not os.path.exists(output_dir):
+            self.context.logger.log(f"[에러] output 폴더가 없습니다: {output_dir}")
             return
-            
-        with open(output_file, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        self.context.logger.log(f"[진행] output/diff.json 파일을 불러왔습니다.")
-        self._parse_and_add_json(data)
+
+        json_files = sorted(
+            f for f in os.listdir(output_dir)
+            if f.lower().endswith(".json") and os.path.isfile(os.path.join(output_dir, f))
+        )
+        if not json_files:
+            self.context.logger.log("[경고] output 폴더에 불러올 .json 파일이 없습니다.")
+            return
+
+        total_added = 0
+        loaded_files = 0
+        for fname in json_files:
+            fpath = os.path.join(output_dir, fname)
+            try:
+                with open(fpath, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                self.context.logger.log(f"[진행] output/{fname} 파일을 불러왔습니다.")
+                total_added += self._parse_and_add_json(data)
+                loaded_files += 1
+            except Exception as e:
+                self.context.logger.log(f"[에러] {fname} 로드 실패: {e}")
+
+        self.context.logger.log(f"[완료] output 폴더에서 {loaded_files}개 JSON 파일, 총 {total_added}개 항목을 불러왔습니다.")
 
     def load_file(self):
         filepath = fd.askopenfilename(filetypes=[("JSON Files", "*.json")])
@@ -660,8 +735,7 @@ class ScriptPage(ttk.Frame):
                     dialog.destroy()
                 except Exception as e:
                     self.context.logger.log(f"[에러] JSON 파싱 실패: {e}")
-                    import tkinter.messagebox as mb
-                    mb.showerror("파싱 에러", f"유효하지 않은 JSON 텍스트입니다:\\n{e}", parent=dialog)
+                    mb.showerror("파싱 에러", f"유효하지 않은 JSON 텍스트입니다:\n{e}", parent=dialog)
             else:
                 dialog.destroy()
                 
@@ -677,68 +751,49 @@ class ScriptPage(ttk.Frame):
         self.context.logger.log("목록이 초기화되었습니다.")
 
     def generate_tool(self):
-        import threading
-        thread = threading.Thread(target=self._generate_tool_thread)
-        thread.daemon = True
-        thread.start()
-
-    def _generate_tool_thread(self):
+        # 메인 스레드에서 선택 항목 수집 및 경고 팝업 표시 (Tkinter 스레드 안전성 보장)
         selected = self.tree.selection()
         if not selected:
             self.context.logger.log("[경고] 픽스툴에 포함할 항목을 선택해주세요.")
             return
-            
+
         final_data = {key: self.loaded_data[key] for key in selected}
-        
-        # Stride 변경 경고 팝업 (자동 변환이 불가능한 경우만)
-        has_unfixable_stride_changes = False
-        for val in final_data.values():
-            if val.get("STRIDE_CHANGES"):
-                is_fixable = True
-                layout_dict = val.get("LAYOUT_CHANGES", {})
-                if not layout_dict:
-                    is_fixable = False
-                else:
-                    for comp_name, layout in layout_dict.items():
-                        if layout.get("added") or layout.get("removed") or not layout.get("changes"):
-                            is_fixable = False
-                            break
-                
-                if not is_fixable:
-                    has_unfixable_stride_changes = True
-                    break
-                
-        if has_unfixable_stride_changes:
-            import tkinter.messagebox as mb
+
+        if any(self._has_unfixable_stride_changes(val) for val in final_data.values()):
             answer = mb.askyesno(
-                "경고", 
+                "경고",
                 "선택된 항목 중 버퍼 규격(Stride)이 변경된 에셋이 포함되어 있습니다.\n\n픽스툴로는 이러한 규격 변경을 완벽히 복구할 수 없으며, 모델이 깨질 위험이 큽니다. 블렌더를 통한 수동 업데이트가 권장됩니다.\n\n그래도 픽스툴을 생성하시겠습니까?",
-                parent=self
+                parent=self,
             )
             if not answer:
                 self.context.logger.log("픽스툴 작성이 취소되었습니다.")
                 return
-        
-        if not os.path.exists(self.context.output_dir):
-            os.makedirs(self.context.output_dir)
-            
+
+        thread = threading.Thread(
+            target=self._generate_tool_thread,
+            args=(final_data, len(selected)),
+            daemon=True,
+        )
+        thread.start()
+
+    def _generate_tool_thread(self, final_data, selected_count):
+        os.makedirs(self.context.output_dir, exist_ok=True)
         output_path = os.path.join(self.context.output_dir, "auto_update_mod.py")
-        
+
         try:
             generate_script(final_data, output_path)
-            self.context.logger.log(f"=========================================")
-            self.context.logger.log(f"[성공] 픽스툴 작성이 완료되었습니다!")
+            self.context.logger.log("=========================================")
+            self.context.logger.log("[성공] 픽스툴 작성이 완료되었습니다!")
             self.context.logger.log(f"저장 위치: {output_path}")
-            self.context.logger.log(f"선택된 {len(selected)}개의 에셋 변경사항이 스크립트에 탑재되었습니다.")
-            self.context.logger.log(f"=========================================")
-            
-            # 탐색기 열기
+            self.context.logger.log(f"선택된 {selected_count}개의 에셋 변경사항이 스크립트에 탑재되었습니다.")
+            self.context.logger.log("=========================================")
+
             if os.name == 'nt':
                 os.startfile(self.context.output_dir)
-                
-        except Exception as e:
+
+        except Exception:
             err_msg = traceback.format_exc()
-            self.context.logger.log(f"[에러] 픽스툴 작성 실패:\\n{err_msg}")
+            self.context.logger.log(f"[에러] 픽스툴 작성 실패:\n{err_msg}")
 
     def on_tree_click(self, event):
         item = self.tree.identify_row(event.y)
